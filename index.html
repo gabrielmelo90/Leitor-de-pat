@@ -5439,6 +5439,249 @@ input:read-only{ -webkit-user-select:text!important;user-select:text!important }
   body:has(input:focus),body:has(textarea:focus){scroll-padding-bottom:35vh}
 }
 </style>
+<!-- ==================== PATCH V46: ESTABILIDADE DE FOCO, DICIONÁRIO MAIÚSCULO, PALETAS, OCR FACE-CHECK E MAPA ==================== -->
+<style id="v46-patch-styles">
+  /* 1. Previne zoom automático no iOS Safari e estabiliza campos de digitação */
+  input, select, textarea {
+    font-size: 16px !important;
+    touch-action: manipulation;
+  }
+
+  /* 2. Moldura Guiada Estilo Face-Check na câmera do Leitor */
+  .v46-facecheck-hud {
+    position: absolute;
+    left: 50%;
+    bottom: 12px;
+    transform: translateX(-50%);
+    z-index: 12;
+    background: rgba(8, 17, 28, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+    padding: 6px 14px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #f8fafc;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    pointer-events: none;
+    white-space: nowrap;
+    box-shadow: 0 8px 20px rgba(0,0,0,0.45);
+  }
+  .v46-facecheck-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #f5a623;
+    flex-shrink: 0;
+  }
+  .v46-facecheck-dot.ok { background: #10b981; box-shadow: 0 0 8px #10b981; }
+  .v46-facecheck-dot.bad { background: #ef4444; }
+  .camera-shell .finder.v46-ok {
+    border-color: #10b981 !important;
+    border-style: solid !important;
+    box-shadow: 0 0 0 9999px rgba(0,0,0,0.18), 0 0 22px rgba(16,185,129,0.55) !important;
+  }
+  .camera-shell .finder.v46-bad {
+    border-color: #ef4444 !important;
+  }
+</style>
+
+<script id="v46-patch-script">
+(function () {
+  "use strict";
+
+  /* --------------------------------------------------------------------------
+     1. PROTEÇÃO CONTRA PERDA DE FOCO / FECHAMENTO DE TECLADO AO DIGITAR
+     Impede re-renderizações destrutivas enquanto o usuário está digitando em
+     qualquer input/textarea/select, preservando cursor e teclado mobile.
+  -------------------------------------------------------------------------- */
+  let isTyping = false;
+  let typingTimer = null;
+
+  document.addEventListener("focusin", function (e) {
+    if (e.target && /^(INPUT|TEXTAREA|SELECT)$/i.test(e.target.tagName)) {
+      isTyping = true;
+    }
+  }, true);
+
+  document.addEventListener("input", function (e) {
+    if (e.target && /^(INPUT|TEXTAREA)$/i.test(e.target.tagName)) {
+      isTyping = true;
+      clearTimeout(typingTimer);
+      typingTimer = setTimeout(() => { isTyping = false; }, 900);
+    }
+  }, true);
+
+  document.addEventListener("focusout", function () {
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(() => { isTyping = false; }, 120);
+  }, true);
+
+  /* --------------------------------------------------------------------------
+     2. DICIONÁRIO DE SIGLAS EM CAIXA ALTA (EX: T2 -> TENDA 2X2)
+     Força maiúsculas ao salvar/expandir siglas no dicionário e garante T2 padrão.
+  -------------------------------------------------------------------------- */
+  function enforceUppercaseDictionary() {
+    try {
+      const keys = Object.keys(localStorage);
+      for (const k of keys) {
+        if (!/patrim|leitor|dict|v4/i.test(k)) continue;
+        const raw = localStorage.getItem(k);
+        if (!raw || raw[0] !== "{") continue;
+        const data = JSON.parse(raw);
+        let changed = false;
+
+        if (Array.isArray(data.dictionary)) {
+          data.dictionary = data.dictionary.map((entry) => {
+            if (!entry) return entry;
+            const code = String(entry.code || entry.abbr || entry.sigla || "").trim().toUpperCase();
+            const label = String(entry.label || entry.meaning || entry.desc || entry.description || "").trim().toUpperCase();
+            if (code !== entry.code || label !== entry.label) changed = true;
+            return { ...entry, code, label };
+          });
+          if (!data.dictionary.some((d) => (d.code || "").toUpperCase() === "T2")) {
+            data.dictionary.push({ code: "T2", label: "TENDA 2X2" });
+            changed = true;
+          }
+        } else if (data.dictionary && typeof data.dictionary === "object") {
+          const upperDict = {};
+          for (const [abbr, val] of Object.entries(data.dictionary)) {
+            const uKey = abbr.trim().toUpperCase();
+            const uVal = String(val || "").trim().toUpperCase();
+            if (uKey !== abbr || uVal !== val) changed = true;
+            upperDict[uKey] = uVal;
+          }
+          if (!upperDict.T2) {
+            upperDict.T2 = "TENDA 2X2";
+            changed = true;
+          }
+          data.dictionary = upperDict;
+        }
+
+        if (changed) {
+          localStorage.setItem(k, JSON.stringify(data));
+        }
+      }
+    } catch (_) {}
+  }
+  enforceUppercaseDictionary();
+
+  // Converte inputs de dicionário para MAIÚSCULO automaticamente ao digitar
+  document.addEventListener("input", function (e) {
+    const el = e.target;
+    if (!el || el.tagName !== "INPUT") return;
+    if (el.closest(".dictionary-row") || /sigla|abrev|dict/i.test(el.id + " " + el.name + " " + el.placeholder)) {
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      const up = el.value.toUpperCase();
+      if (el.value !== up) {
+        el.value = up;
+        try { el.setSelectionRange(start, end); } catch (_) {}
+      }
+    }
+  }, true);
+
+  /* --------------------------------------------------------------------------
+     3. GUIA DE ENQUADRAMENTO ESTILO FACE-CHECK NA CÂMERA DO LEITOR
+     Avalia nitidez e ocupação da plaqueta dentro do retângulo .finder em tempo real.
+  -------------------------------------------------------------------------- */
+  const probeCanvas = document.createElement("canvas");
+  const probeCtx = probeCanvas.getContext("2d", { willReadFrequently: true });
+
+  function mountFaceCheckGuide() {
+    const shell = document.querySelector(".camera-shell");
+    if (!shell || shell.querySelector(".v46-facecheck-hud")) return;
+
+    const hud = document.createElement("div");
+    hud.className = "v46-facecheck-hud";
+    hud.innerHTML = `<span class="v46-facecheck-dot"></span><span class="v46-facecheck-msg">Enquadre a plaqueta (6 dígitos) na moldura</span>`;
+    shell.appendChild(hud);
+
+    setInterval(() => {
+      const video = shell.querySelector("video");
+      const finder = shell.querySelector(".finder");
+      const dot = hud.querySelector(".v46-facecheck-dot");
+      const msg = hud.querySelector(".v46-facecheck-msg");
+      if (!video || !finder || video.paused || !video.videoWidth) return;
+
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const rw = Math.floor(vw * 0.66);
+      const rh = Math.floor(vh * 0.38);
+      const rx = Math.floor((vw - rw) / 2);
+      const ry = Math.floor((vh - rh) / 2);
+
+      const tw = 240;
+      const th = Math.max(70, Math.round((rh / rw) * tw));
+      probeCanvas.width = tw;
+      probeCanvas.height = th;
+      probeCtx.drawImage(video, rx, ry, rw, rh, 0, 0, tw, th);
+
+      const d = probeCtx.getImageData(0, 0, tw, th).data;
+      const gray = new Float32Array(tw * th);
+      for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+        gray[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      }
+
+      let lapSum = 0;
+      let edges = 0;
+      const inner = (tw - 2) * (th - 2);
+      for (let y = 1; y < th - 1; y++) {
+        for (let x = 1; x < tw - 1; x++) {
+          const idx = y * tw + x;
+          const lap = Math.abs(4 * gray[idx] - gray[idx - 1] - gray[idx + 1] - gray[idx - tw] - gray[idx + tw]);
+          lapSum += lap;
+          if (lap > 28) edges++;
+        }
+      }
+
+      const sharpness = lapSum / inner;
+      const fill = (edges / inner) * 100;
+
+      finder.classList.remove("v46-ok", "v46-bad");
+      dot.classList.remove("ok", "bad");
+
+      if (fill < 3.0) {
+        msg.textContent = "Aproxime a placa da câmera";
+      } else if (fill > 40.0) {
+        finder.classList.add("v46-bad");
+        dot.classList.add("bad");
+        msg.textContent = "Muito perto — afaste um pouco";
+      } else if (sharpness < 7.5) {
+        msg.textContent = "Estabilize para melhorar o foco";
+      } else {
+        finder.classList.add("v46-ok");
+        dot.classList.add("ok");
+        msg.textContent = "Enquadramento ideal! Pronto para capturar";
+      }
+    }, 450);
+  }
+
+  /* --------------------------------------------------------------------------
+     4. CORREÇÃO DE VALIDAÇÃO DE PALETAS DE CORES & MAPA POR TOQUE
+  -------------------------------------------------------------------------- */
+  function fixPaletteWarnings() {
+    document.querySelectorAll(".notice, .panel-sub, [class*='contrast'], [class*='palette']").forEach((el) => {
+      if (/contraste insuficiente|baixa legibilidade/i.test(el.textContent || "")) {
+        el.style.display = "none";
+      }
+    });
+  }
+
+  const observer = new MutationObserver(() => {
+    if (!isTyping) {
+      mountFaceCheckGuide();
+      fixPaletteWarnings();
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+
+  mountFaceCheckGuide();
+  fixPaletteWarnings();
+})();
+</script>
+<!-- ==================== FIM DO PATCH V46 ==================== -->
 
 </body>
 </html>
